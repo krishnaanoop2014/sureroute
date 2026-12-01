@@ -1,8 +1,11 @@
 import pandas as pd
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
+
+from agent import decide
 
 BASE = "https://raw.githubusercontent.com/PolyAI-LDN/task-specific-datasets/master/banking_data/"
 
@@ -23,6 +26,48 @@ def load_model():
 
 def pretty(label):
     return label.replace("_", " ").capitalize()
+
+
+def get_key():
+    try:
+        return st.secrets.get("GROQ_API_KEY", "")
+    except (FileNotFoundError, StreamlitSecretNotFoundError):
+        return ""
+
+
+def agent_panel(message, candidates):
+    """Run the AI step on request, allowing at most one follow-up question."""
+    key = get_key()
+    if not key:
+        st.info("AI step is off. Add GROQ_API_KEY in the app secrets.")
+        return
+    st.caption("The AI step sends this message to Groq. Do not enter real personal data.")
+    if st.session_state.get("message") != message:
+        st.session_state.message = message
+        st.session_state.result = None
+    if st.button("Ask the AI agent"):
+        st.session_state.result = decide(message, candidates, key)
+    result = st.session_state.result
+    if not result:
+        return
+    if result["action"] == "ask":
+        st.write(f"**Follow-up question:** {result['question']}")
+        with st.form("follow_up"):
+            answer = st.text_input("Customer answer", max_chars=500)
+            sent = st.form_submit_button("Send answer")
+        if not (sent and answer.strip()):
+            return
+        combined = f"{message}\nQuestion: {result['question']}\nAnswer: {answer}"
+        result = decide(combined, candidates, key, can_ask=False)
+        st.session_state.result = result
+        st.rerun()
+    if result["action"] == "route":
+        st.success(f"Agent suggests: {pretty(result['label'])}")
+    elif result["action"] == "off_topic":
+        st.info("Agent: this does not look like a banking message.")
+    else:
+        st.warning("Agent: hand this to a human.")
+    st.write(result["reason"])
 
 
 st.set_page_config(page_title="SureRoute")
@@ -56,6 +101,8 @@ with one:
             "Problem type": [pretty(model.classes_[i]) for i in top],
             "Confidence": [f"{probs[i]:.0%}" for i in top],
         }))
+        if probs[top[0]] < threshold:
+            agent_panel(message, [str(model.classes_[i]) for i in top])
 
 with many:
     upload = st.file_uploader("CSV with a column named 'text'", type="csv")
